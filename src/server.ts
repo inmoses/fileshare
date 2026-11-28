@@ -1,9 +1,12 @@
 import { SQL } from "bun";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import service from "./service.ts";
 
 // 单个文件上限 10MB，总容量上限 2GB（Prisma 免费档的数据库存储）
 const MAX_FILE_SIZE = 10 * 1024 * 1024;
 const CAP_BYTES = 2147483648;
+const SESSION_COOKIE = "fileshare_session";
+const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60;
 
 // ---- 数据库连接（懒加载：服务启动时不强制连库，首次访问数据库时才建连接）----
 
@@ -68,7 +71,10 @@ function randomCode(): string {
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "Content-Type": "application/json; charset=utf-8" },
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+    },
   });
 }
 
@@ -76,6 +82,85 @@ function errorPage(title: string, message: string, status = 404): Response {
   return new Response(
     `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title><style>body{font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;max-width:560px;margin:15vh auto 0;padding:0 20px;color:#333;text-align:center}h1{font-size:22px}a{color:#2563eb}</style></head><body><h1>${title}</h1><p>${message}</p><p><a href="/">回文件快传首页</a></p></body></html>`,
     { status, headers: { "Content-Type": "text/html; charset=utf-8" } },
+  );
+}
+
+function getAuthConfig(): { password: string; secret: string } | null {
+  const password = process.env.FILESHARE_PASSWORD;
+  const secret = process.env.FILESHARE_SESSION_SECRET;
+  if (!password || password.length < 12 || !secret || Buffer.byteLength(secret) < 32) {
+    return null;
+  }
+  return { password, secret };
+}
+
+function sessionSignature(
+  expires: string,
+  config: { password: string; secret: string },
+): string {
+  const passwordVersion = createHash("sha256")
+    .update(config.password)
+    .digest("hex");
+  return createHmac("sha256", config.secret)
+    .update(`fileshare-session:${expires}:${passwordVersion}`)
+    .digest("base64url");
+}
+
+function isAuthenticated(req: Request): boolean {
+  const config = getAuthConfig();
+  if (!config) return false;
+  const cookie = req.headers
+    .get("cookie")
+    ?.split(";")
+    .map((part) => part.trim())
+    .find((part) => part.startsWith(`${SESSION_COOKIE}=`))
+    ?.slice(SESSION_COOKIE.length + 1);
+  if (!cookie) return false;
+
+  const separator = cookie.indexOf(".");
+  if (separator < 1) return false;
+  const expires = cookie.slice(0, separator);
+  const signature = cookie.slice(separator + 1);
+  if (!/^\d+$/.test(expires) || !/^[A-Za-z0-9_-]{43}$/.test(signature)) {
+    return false;
+  }
+  if (Number(expires) <= Math.floor(Date.now() / 1000)) return false;
+
+  const expected = Buffer.from(sessionSignature(expires, config));
+  const actual = Buffer.from(signature);
+  return timingSafeEqual(expected, actual);
+}
+
+function authFailure(): Response {
+  if (!getAuthConfig()) {
+    return json(
+      { error: "服务尚未配置有效的登录密码和会话密钥" },
+      503,
+    );
+  }
+  return json({ error: "请先登录" }, 401);
+}
+
+function isSameOrigin(req: Request): boolean {
+  const origin = req.headers.get("origin");
+  if (!origin) return true;
+  try {
+    return new URL(origin).origin === new URL(req.url).origin;
+  } catch {
+    return false;
+  }
+}
+
+function loginPage(): Response {
+  const configured = getAuthConfig() !== null;
+  return new Response(
+    `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>登录 - 文件快传</title><style>body{font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;max-width:380px;margin:15vh auto;padding:0 20px;color:#1f2937}h1{font-size:24px}form{display:grid;gap:12px}input,button{box-sizing:border-box;padding:11px 12px;font:inherit;border:1px solid #d1d5db;border-radius:6px}button{background:#2563eb;color:#fff;border:0;cursor:pointer}#message{min-height:20px;color:#dc2626;font-size:14px}</style></head><body><h1>文件快传登录</h1><p>${configured ? "请输入访问密码以继续。" : "服务尚未配置有效密码。请设置 FILESHARE_PASSWORD（至少 12 个字符）和 FILESHARE_SESSION_SECRET（至少 32 字节）。"}</p><form id="login"><label for="password">访问密码</label><input id="password" type="password" autocomplete="current-password" required ${configured ? "" : "disabled"}><button ${configured ? "" : "disabled"}>登录</button></form><p id="message" role="alert"></p><script>const form=document.getElementById("login"),message=document.getElementById("message");form.addEventListener("submit",async(e)=>{e.preventDefault();message.textContent="";try{const r=await fetch("/api/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({password:document.getElementById("password").value})});const data=await r.json();if(!r.ok){message.textContent=data.error||"登录失败";return}location.replace("/")}catch{message.textContent="登录失败，请稍后重试"}});</script></body></html>`,
+    {
+      headers: {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+      },
+    },
   );
 }
 
@@ -247,6 +332,7 @@ const HOME_PAGE = `<!DOCTYPE html>
 <body>
 <h1>📁 文件快传</h1>
 <p class="sub">上传文件，得到一个分享链接，发给别人就能下载。单个文件不超过 10MB。</p>
+<p><button id="logout" type="button">退出登录</button></p>
 
 <div class="storage">
   <span id="storageText">正在读取存储用量…</span>
@@ -267,6 +353,11 @@ const HOME_PAGE = `<!DOCTYPE html>
 <script>
 const $ = (id) => document.getElementById(id);
 const drop = $("drop"), picker = $("picker"), msg = $("msg"), list = $("list");
+
+$("logout").addEventListener("click", async () => {
+  await fetch("/api/logout", { method: "POST" });
+  location.replace("/");
+});
 
 function fmtSize(n) {
   if (n < 1024) return n + " B";
@@ -407,17 +498,68 @@ async function handleRequest(req: Request): Promise<Response> {
   const path = url.pathname;
   try {
     if (req.method === "GET" && path === "/") {
+      if (!isAuthenticated(req)) return loginPage();
       return new Response(HOME_PAGE, {
-        headers: { "Content-Type": "text/html; charset=utf-8" },
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+    if (req.method === "POST" && path === "/api/login") {
+      if (!isSameOrigin(req)) return json({ error: "请求来源不合法" }, 403);
+      const config = getAuthConfig();
+      if (!config) return json({ error: "服务尚未配置有效的登录密码和会话密钥" }, 503);
+      let body: unknown;
+      try {
+        body = await req.json();
+      } catch {
+        return json({ error: "登录请求格式不正确" }, 400);
+      }
+      const password =
+        typeof body === "object" && body !== null && "password" in body
+          ? body.password
+          : null;
+      if (typeof password !== "string" || password.length > 1024) {
+        return json({ error: "密码不正确" }, 401);
+      }
+      const expected = createHash("sha256").update(config.password).digest();
+      const actual = createHash("sha256").update(password).digest();
+      if (!timingSafeEqual(expected, actual)) {
+        return json({ error: "密码不正确" }, 401);
+      }
+      const expires = String(Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS);
+      const secure = url.protocol === "https:" ? "; Secure" : "";
+      return new Response(JSON.stringify({ ok: true }), {
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+          "Set-Cookie": `${SESSION_COOKIE}=${expires}.${sessionSignature(expires, config)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_TTL_SECONDS}${secure}`,
+        },
+      });
+    }
+    if (req.method === "POST" && path === "/api/logout") {
+      if (!isSameOrigin(req)) return json({ error: "请求来源不合法" }, 403);
+      const secure = url.protocol === "https:" ? "; Secure" : "";
+      return new Response(JSON.stringify({ ok: true }), {
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+          "Set-Cookie": `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${secure}`,
+        },
       });
     }
     if (req.method === "POST" && path === "/api/upload") {
+      if (!isAuthenticated(req)) return authFailure();
+      if (!isSameOrigin(req)) return json({ error: "请求来源不合法" }, 403);
       return await handleUpload(req);
     }
     if (req.method === "GET" && path === "/api/files") {
+      if (!isAuthenticated(req)) return authFailure();
       return await handleList();
     }
     if (req.method === "GET" && path === "/api/stats") {
+      if (!isAuthenticated(req)) return authFailure();
       return await handleStats();
     }
     if (req.method === "GET" && path.startsWith("/f/")) {
@@ -428,6 +570,8 @@ async function handleRequest(req: Request): Promise<Response> {
       return await handleDownload(code);
     }
     if (req.method === "DELETE" && path.startsWith("/api/files/")) {
+      if (!isAuthenticated(req)) return authFailure();
+      if (!isSameOrigin(req)) return json({ error: "请求来源不合法" }, 403);
       const code = decodeURIComponent(path.slice("/api/files/".length));
       if (!code || code.includes("/")) {
         return json({ error: "链接不对" }, 400);
