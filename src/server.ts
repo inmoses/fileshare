@@ -145,6 +145,7 @@ function isSameOrigin(_req: Request): boolean {
   return true;
 }
 
+
 function loginPage(): Response {
   const configured = getAuthConfig() !== null;
   return new Response(
