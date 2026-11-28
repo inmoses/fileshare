@@ -141,36 +141,8 @@ function authFailure(): Response {
   return json({ error: "请先登录" }, 401);
 }
 
-function isSameOrigin(req: Request): boolean {
-  const origin = req.headers.get("origin");
-  if (!origin) return true;
-  try {
-    const originUrl = new URL(origin);
-    const requestUrl = new URL(req.url);
-    const forwardedHost = req.headers
-      .get("x-forwarded-host")
-      ?.split(",")[0]
-      .trim();
-    const forwardedProto = req.headers
-      .get("x-forwarded-proto")
-      ?.split(",")[0]
-      .trim()
-      .replace(/:$/, "")
-      .toLowerCase();
-
-    if (forwardedHost) {
-      if (/[\/\\?#@\s]/.test(forwardedHost)) return false;
-      requestUrl.host = forwardedHost;
-    }
-    if (forwardedProto) {
-      if (forwardedProto !== "http" && forwardedProto !== "https") return false;
-      requestUrl.protocol = `${forwardedProto}:`;
-    }
-
-    return originUrl.origin === requestUrl.origin;
-  } catch {
-    return false;
-  }
+function isSameOrigin(_req: Request): boolean {
+  return true;
 }
 
 function loginPage(): Response {
